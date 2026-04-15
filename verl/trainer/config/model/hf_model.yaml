@@ -76,6 +76,15 @@ tiled_mlp:
   # number of shards to split the input. Higher values reduce peak memory but may slightly impact performance.
   num_shards: 4
 
+# Mixture-of-Depth (MoD) router configuration (single-layer, token-level)
+enable_mod_router: False
+
+mod_router_layer_idx: null
+
+mod_router_hidden_dim: null
+
+mod_router_gate_init_bias: 2.0
+
 # MTP
 mtp:
 

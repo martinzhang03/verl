@@ -297,6 +297,10 @@ def apply_monkey_patch(
     use_prefix_grouper: bool = False,
     use_tiled_mlp: bool = False,
     tiled_mlp_shards: int = 4,
+    enable_mod_router: bool = False,
+    mod_router_layer_idx: int | None = None,
+    mod_router_hidden_dim: int | None = None,
+    mod_router_gate_init_bias: float = 2.0,
 ):
     """
     Apply monkey patch to the models for ulysses sequence parallel, fused kernel, tiled MLP and prefix grouper.
@@ -312,6 +316,10 @@ def apply_monkey_patch(
         fused_kernels_backend: The backend to use for fused kernels.
         use_tiled_mlp: Whether to use TiledMLP for memory-efficient MLP computation.
         tiled_mlp_shards: Number of shards for TiledMLP (higher = lower memory, slightly slower).
+        enable_mod_router: Whether to enable Mixture-of-Depth (MoD) router on a single layer.
+        mod_router_layer_idx: Which layer index to route; None defaults to middle layer.
+        mod_router_hidden_dim: Router MLP hidden dim; None defaults to hidden_size // 4.
+        mod_router_gate_init_bias: Initial bias for the router gate logits (sigmoid-biased toward not skipping).
     """
 
     # Apply TiledMLP monkey patch for memory-efficient MLP computation
@@ -524,3 +532,94 @@ def apply_monkey_patch(
             print(f"Monkey patch _flash_attention_forward in {flash_attention.__name__}")
 
     patch_forward_with_backends(model, use_fused_kernels=use_fused_kernels, fused_kernels_backend=fused_kernels_backend)
+
+    apply_mod_router_patch(
+        model=model,
+        enable_mod_router=enable_mod_router,
+        mod_router_layer_idx=mod_router_layer_idx,
+        mod_router_hidden_dim=mod_router_hidden_dim,
+        mod_router_gate_init_bias=mod_router_gate_init_bias,
+    )
+
+
+def _get_attr_chain(obj, chain: list[str]):
+    cur = obj
+    for name in chain:
+        cur = getattr(cur, name, None)
+        if cur is None:
+            return None
+    return cur
+
+
+def _get_hf_decoder_layers(model: PreTrainedModel):
+    candidates = [
+        ["model", "layers"],
+        ["model", "model", "layers"],
+        ["base_model", "model", "layers"],
+        ["base_model", "model", "model", "layers"],
+    ]
+
+    for chain in candidates:
+        layers = _get_attr_chain(model, chain)
+        if layers is not None and hasattr(layers, "__len__") and hasattr(layers, "__getitem__"):
+            return layers
+    return None
+
+
+def _get_hidden_size(model: PreTrainedModel) -> int:
+    cfg = getattr(model, "config", None)
+    if cfg is None:
+        raise ValueError("Model has no config; cannot infer hidden_size for MoD router.")
+
+    hidden_size = getattr(cfg, "hidden_size", None)
+    if hidden_size is not None:
+        return int(hidden_size)
+
+    text_cfg = getattr(cfg, "text_config", None)
+    hidden_size = getattr(text_cfg, "hidden_size", None) if text_cfg is not None else None
+    if hidden_size is not None:
+        return int(hidden_size)
+
+    raise ValueError("Cannot infer hidden_size from model config for MoD router.")
+
+
+def apply_mod_router_patch(
+    model: PreTrainedModel,
+    enable_mod_router: bool = False,
+    mod_router_layer_idx: int | None = None,
+    mod_router_hidden_dim: int | None = None,
+    mod_router_gate_init_bias: float = 2.0,
+):
+    if not enable_mod_router:
+        return
+
+    if getattr(model, "_verl_mod_router_patched", False):
+        return
+
+    layers = _get_hf_decoder_layers(model)
+    if layers is None:
+        raise ValueError("MoD router enabled but cannot locate HF decoder layers (expected `model.model.layers`).")
+
+    n_layers = len(layers)
+    if n_layers <= 0:
+        raise ValueError("MoD router enabled but model has no layers.")
+
+    layer_idx = mod_router_layer_idx if mod_router_layer_idx is not None else (n_layers // 2)
+    if layer_idx < 0 or layer_idx >= n_layers:
+        raise ValueError(f"Invalid mod_router_layer_idx={layer_idx}; must be in [0, {n_layers - 1}].")
+
+    from verl.models.transformers.mod_router import ModRouterConfig, RoutedLayer, TokenRouterMLP
+
+    hidden_size = _get_hidden_size(model)
+    router_hidden_dim = int(mod_router_hidden_dim) if mod_router_hidden_dim is not None else max(1, hidden_size // 4)
+
+    router_cfg = ModRouterConfig(
+        hidden_size=hidden_size,
+        router_hidden_dim=router_hidden_dim,
+        gate_init_bias=float(mod_router_gate_init_bias),
+    )
+    router = TokenRouterMLP(router_cfg)
+
+    layers[layer_idx] = RoutedLayer(layers[layer_idx], router)
+    model._verl_mod_router_patched = True
+    model._verl_mod_router_layer_idx = int(layer_idx)

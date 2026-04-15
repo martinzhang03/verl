@@ -142,6 +142,15 @@ class HFModelConfig(BaseConfig):
     # TiledMLP configuration for memory-efficient MLP computation
     tiled_mlp: dict = field(default_factory=lambda: {"enabled": False, "num_shards": 4})
 
+    # Mixture-of-Depth (MoD) router configuration (single-layer, token-level)
+    enable_mod_router: bool = False
+
+    mod_router_layer_idx: Optional[int] = None
+
+    mod_router_hidden_dim: Optional[int] = None
+
+    mod_router_gate_init_bias: float = 2.0
+
     architectures: Optional[list[str]] = None
 
     mtp: MtpConfig = field(default_factory=MtpConfig)

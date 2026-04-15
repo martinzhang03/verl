@@ -280,6 +280,10 @@ class FSDPEngine(BaseEngine):
                 ulysses_sp_size=self.ulysses_sequence_parallel_size,
                 use_fused_kernels=use_fused_kernels,
                 fused_kernels_backend=fused_kernels_backend,
+                enable_mod_router=getattr(self.model_config, "enable_mod_router", False),
+                mod_router_layer_idx=getattr(self.model_config, "mod_router_layer_idx", None),
+                mod_router_hidden_dim=getattr(self.model_config, "mod_router_hidden_dim", None),
+                mod_router_gate_init_bias=getattr(self.model_config, "mod_router_gate_init_bias", 2.0),
             )
 
             # some parameters may not in torch_dtype
